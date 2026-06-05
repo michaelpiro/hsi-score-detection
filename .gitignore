@@ -1,0 +1,18 @@
+# Dataset (download separately — see data/README.md)
+data/*.mat
+data/*.npy
+
+# Experiment outputs
+results/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.DS_Store
+.venv/
+venv/
+*.egg-info/
+.idea/
+.vscode/
+*.pt
+*.pkl

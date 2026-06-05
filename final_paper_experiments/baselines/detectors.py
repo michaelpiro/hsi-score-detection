@@ -1,0 +1,334 @@
+"""
+baselines/detectors.py — Unified detector API.
+
+All detectors accept numpy arrays and return (n_test,) score arrays
+where higher values indicate more likely target.
+
+Detectors implemented:
+  AMF                  — Adaptive Matched Filter
+  Reg-AMF              — Diagonal-loaded AMF
+  CEM                  — Constrained Energy Minimization
+  DSM additive         — Score-based LMP, additive model
+  DSM replacement      — Score-based LMP, replacement model
+  AMF replacement      — Gaussian closed-form, replacement model
+  GMM-GLRT (additive)  — Grid-search GLRT with sklearn GMM
+  GMM-GLRT (replace)   — Grid-search GLRT with Jacobian correction
+  Exact-GLRT           — One-step GLRT for replacement (Vincent & Besson 2019)
+  DLTD                 — Distribution-Level Target Detection (Ma et al. 2026)
+  SMGLRT               — Segmented-Mixing GLRT (Ma et al. 2025)
+"""
+
+import numpy as np
+import torch
+from sklearn.mixture import GaussianMixture
+
+import sys, os
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '..', '..'))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from dsm_model import compute_scores
+
+
+# ===========================================================================
+# Classical additive detectors
+# ===========================================================================
+
+def amf(test_data: np.ndarray, train_data: np.ndarray,
+        s: np.ndarray) -> np.ndarray:
+    """Adaptive Matched Filter: T(y) = sᵀΣ̂⁻¹(y−μ̂) / sqrt(sᵀΣ̂⁻¹s)."""
+    mu    = train_data.mean(axis=0)
+    Sigma = np.cov(train_data, rowvar=False)
+    Sigma = (Sigma + Sigma.T) / 2
+    eigv, eigvec = np.linalg.eigh(Sigma)
+    eigv = np.clip(eigv, eigv.max() * 1e-12, None)
+    Si   = eigvec @ np.diag(1.0 / eigv) @ eigvec.T
+    Si_s = Si @ s
+    norm = np.sqrt(float(s @ Si_s) + 1e-12)
+    return (test_data - mu) @ Si_s / norm
+
+
+def reg_amf(test_data: np.ndarray, train_data: np.ndarray,
+            s: np.ndarray, sigma: float) -> np.ndarray:
+    """Diagonal-loaded AMF: T(y) = sᵀ(Σ̂+σ²I)⁻¹(y−μ̂) / sqrt(sᵀ(Σ̂+σ²I)⁻¹Σ̂(Σ̂+σ²I)⁻¹s)."""
+    mu    = train_data.mean(axis=0)
+    Sigma = np.cov(train_data, rowvar=False)
+    Sigma = (Sigma + Sigma.T) / 2
+    Sr    = Sigma + float(sigma) ** 2 * np.eye(len(s))
+    Si    = np.linalg.inv(Sr)
+    Si_s  = Si @ s
+    denom = np.sqrt(float(Si_s @ Sigma @ Si_s) + 1e-12)
+    return (test_data - mu) @ Si_s / denom
+
+
+def cem(test_data: np.ndarray, train_data: np.ndarray,
+        s: np.ndarray) -> np.ndarray:
+    """
+    Constrained Energy Minimization.
+    Filter w = R⁻¹s / (sᵀR⁻¹s), R = XᵀX/n (autocorrelation, no mean subtraction).
+    """
+    n, d = train_data.shape
+    R    = (train_data.T @ train_data) / n
+    R    = (R + R.T) / 2 + 1e-8 * np.eye(d)
+    eigv, eigvec = np.linalg.eigh(R)
+    eigv = np.clip(eigv, eigv.max() * 1e-12, None)
+    Ri   = eigvec @ np.diag(1.0 / eigv) @ eigvec.T
+    Ri_s = Ri @ s
+    w    = Ri_s / (float(s @ Ri_s) + 1e-12)
+    return test_data @ w
+
+
+def dsm_additive(test_data: np.ndarray, train_data: np.ndarray,
+                 model, s: np.ndarray) -> np.ndarray:
+    """
+    DSM-LMP for the additive target model.
+    T(y) = −sᵀ(ψ̂(y) − z̄) / sqrt(sᵀĈ_ψs)
+    """
+    model.eval()
+    z_train = compute_scores(model, train_data)        # (n, d)
+    z_bar   = z_train.mean(axis=0)
+    C_psi   = np.cov(z_train, rowvar=False)
+    if C_psi.ndim == 0:
+        C_psi = np.array([[float(C_psi)]])
+    z_test  = compute_scores(model, test_data)         # (n_test, d)
+    norm    = np.sqrt(max(float(s @ C_psi @ s), 1e-12))
+    return -((z_test - z_bar) @ s) / norm
+
+
+def gmm_glrt(test_data: np.ndarray, train_data: np.ndarray,
+             s: np.ndarray, K: int = 3, theta_min: float = 0.0,
+             theta_max: float = 2.0, theta_steps: int = 50) -> np.ndarray:
+    """
+    GMM-GLRT for the additive model.
+    Fits a K-component GMM on train_data, then:
+        T(y) = max_θ [log p(y − θs)] − log p(y)
+    """
+    gm = GaussianMixture(n_components=K, covariance_type='full',
+                         n_init=5, random_state=0)
+    gm.fit(train_data)
+    log_p0   = gm.score_samples(test_data)            # (n_test,)
+    thetas   = np.linspace(theta_min, theta_max, theta_steps)
+    log_grid = np.column_stack([
+        gm.score_samples(test_data - th * s) for th in thetas
+    ])                                                  # (n_test, steps)
+    return log_grid.max(axis=1) - log_p0
+
+
+# ===========================================================================
+# Replacement model detectors
+# ===========================================================================
+
+def dsm_replacement(test_data: np.ndarray, train_data: np.ndarray,
+                    model, s: np.ndarray) -> np.ndarray:
+    """
+    DSM-LMP for the replacement target model y = (1−θ)w + θs.
+        T(y) = (ψ(y)ᵀ(y−s) − r̄) / std(r_train)
+    """
+    model.eval()
+    psi_train = compute_scores(model, train_data)
+    psi_test  = compute_scores(model, test_data)
+    r_train   = (psi_train * (train_data - s)).sum(axis=1)
+    r_bar, r_std = r_train.mean(), r_train.std() + 1e-12
+    r_test    = (psi_test * (test_data - s)).sum(axis=1)
+    return (r_test - r_bar) / r_std
+
+
+def amf_replacement(test_data: np.ndarray, train_data: np.ndarray,
+                    s: np.ndarray) -> np.ndarray:
+    """
+    Gaussian closed-form LMP for the replacement model.
+        T(y) = [d − (y−μ̂)ᵀΣ̂⁻¹(y−s)] / sqrt(2d + (μ̂−s)ᵀΣ̂⁻¹(μ̂−s))
+    """
+    d      = train_data.shape[1]
+    mu     = train_data.mean(axis=0)
+    Sigma  = np.cov(train_data, rowvar=False)
+    Sigma  = (Sigma + Sigma.T) / 2
+    eigv, eigvec = np.linalg.eigh(Sigma)
+    eigv   = np.clip(eigv, eigv.max() * 1e-12, None)
+    Si     = eigvec @ np.diag(1.0 / eigv) @ eigvec.T
+    denom  = np.sqrt(2 * d + float((mu - s) @ Si @ (mu - s)) + 1e-12)
+    scores = (d - ((test_data - mu) @ Si * (test_data - s)).sum(axis=1)) / denom
+    return scores
+
+
+def gmm_glrt_replacement(test_data: np.ndarray, train_data: np.ndarray,
+                          s: np.ndarray, K: int = 3,
+                          theta_min: float = 1e-4, theta_max: float = 0.5,
+                          theta_steps: int = 50) -> np.ndarray:
+    """
+    GMM-GLRT for the replacement model y = (1−θ)w + θs.
+    Includes Jacobian correction −d·log(1−θ) which is mandatory.
+        T(y) = max_θ [log p_GMM(ŷ) − d·log(1−θ)] − log p_GMM(y)
+        where ŷ = (y − θs)/(1−θ)
+    """
+    d  = test_data.shape[1]
+    means, Sigma, weights = _fit_gmm_shared_cov(train_data, K)
+    eigv, eigvec = np.linalg.eigh(Sigma)
+    eigv = np.clip(eigv, 1e-12, None)
+    Si   = eigvec @ np.diag(1.0 / eigv) @ eigvec.T
+    log_det = np.sum(np.log(eigv))
+
+    def _log_gmm(X):
+        n = len(X)
+        lc = np.zeros((n, K))
+        for k in range(K):
+            diff = X - means[k]
+            maha = (diff @ Si * diff).sum(1)
+            lc[:, k] = (np.log(weights[k] + 1e-300)
+                        - 0.5 * (d * np.log(2 * np.pi) + log_det + maha))
+        return np.logaddexp.reduce(lc.T, axis=0)
+
+    log_p0   = _log_gmm(test_data)
+    theta_hi = min(theta_max, 0.99)
+    thetas   = np.linspace(theta_min, theta_hi, theta_steps)
+    best     = np.full(len(test_data), -np.inf)
+    for th in thetas:
+        y_hat = (test_data - th * s) / (1.0 - th)
+        llr   = _log_gmm(y_hat) - d * np.log(1.0 - th) - log_p0
+        best  = np.maximum(best, llr)
+    return best
+
+
+def exact_glrt_replacement(test_data: np.ndarray, train_data: np.ndarray,
+                            s: np.ndarray, alpha_max: float = 0.98,
+                            n_grid: int = 400) -> np.ndarray:
+    """
+    Exact one-step GLRT for the replacement model
+    (Vincent & Besson, CAMSAP 2019 — the 'Kelly counterpart' for replacement).
+
+    log T = max_{α} [−N log(1−α) − (K+1)/2·log(1 + c·q1(α))]
+            + (K+1)/2·log(1 + c·q0)
+    """
+    n, d  = train_data.shape
+    K, N  = n, d
+    c     = K / (K + 1.0)
+    zbar  = train_data.mean(axis=0)
+    Zc    = train_data - zbar
+    S     = (Zc.T @ Zc + (Zc.T @ Zc).T) / 2.0
+    eigv, eigvec = np.linalg.eigh(S)
+    eigv  = np.clip(eigv, eigv.max() * 1e-12, None)
+    Si    = eigvec @ np.diag(1.0 / eigv) @ eigvec.T
+
+    yc    = test_data - zbar
+    q0    = np.einsum('md,dk,mk->m', yc, Si, yc)
+    h0    = 0.5 * (K + 1) * np.log1p(c * q0)
+    smz   = s - zbar
+    best  = np.zeros(len(test_data))
+    for a in np.linspace(0.0, alpha_max, n_grid)[1:]:
+        u    = (yc - a * smz) / (1.0 - a)
+        q1   = np.einsum('md,dk,mk->m', u, Si, u)
+        obj  = -N * np.log(1.0 - a) - 0.5 * (K + 1) * np.log1p(c * q1) + h0
+        best = np.maximum(best, obj)
+    return best
+
+
+# ===========================================================================
+# DLTD and SMGLRT (shared-covariance GMM helpers)
+# ===========================================================================
+
+def _fit_gmm_shared_cov(data: np.ndarray, K: int,
+                         max_iter: int = 100, tol: float = 1e-6,
+                         seed: int = 0):
+    """EM for a K-component GMM with shared covariance matrix."""
+    n, d  = data.shape
+    rng   = np.random.default_rng(seed)
+    means = data[rng.choice(n, K, replace=False)].copy().astype(float)
+    weights = np.ones(K) / K
+    Sigma   = (np.cov(data, rowvar=False).astype(float) + 1e-6 * np.eye(d))
+    Sigma   = (Sigma + Sigma.T) / 2
+    ll_prev = -np.inf
+
+    for _ in range(max_iter):
+        Si      = np.linalg.inv(Sigma)
+        log_det = np.linalg.slogdet(Sigma)[1]
+        lg      = np.zeros((n, K))
+        for k in range(K):
+            diff      = data - means[k]
+            maha      = (diff @ Si * diff).sum(1)
+            lg[:, k]  = (np.log(weights[k] + 1e-300)
+                          - 0.5 * (d * np.log(2 * np.pi) + log_det + maha))
+        ll = np.logaddexp.reduce(lg, axis=1).mean()
+        lg -= np.logaddexp.reduce(lg, axis=1, keepdims=True)
+        gamma = np.exp(lg)
+        nk      = gamma.sum(0) + 1e-10
+        weights = nk / nk.sum()
+        means   = (gamma.T @ data) / nk[:, None]
+        Sigma   = sum(((gamma[:, k:k+1] * (data - means[k])).T @ (data - means[k]))
+                      for k in range(K)) / n
+        Sigma   = (Sigma + Sigma.T) / 2 + 1e-6 * np.eye(d)
+        if abs(ll - ll_prev) < tol:
+            break
+        ll_prev = ll
+    return means, Sigma, weights
+
+
+def dltd(test_data: np.ndarray, train_data: np.ndarray,
+         s: np.ndarray, K: int = 3) -> np.ndarray:
+    """
+    Distribution-Level Target Detection (Ma et al., IEEE GRSL 2026).
+    Requires K ≥ 3 (K=1 gives a degenerate constant score).
+    """
+    means, Sigma, weights = _fit_gmm_shared_cov(train_data, K)
+    eigv, eigvec = np.linalg.eigh(Sigma)
+    eigv         = np.clip(eigv, 1e-12, None)
+    Sis          = eigvec @ np.diag(1.0 / np.sqrt(eigv)) @ eigvec.T
+    V            = (test_data - s) @ Sis.T
+    U            = [(means[k] - test_data) @ Sis.T for k in range(K)]
+    denom_log    = np.array([np.log(weights[l] + 1e-300) - 0.5 * (U[l]**2).sum(1)
+                              for l in range(K)])
+    log_denom    = np.logaddexp.reduce(denom_log, axis=0)
+    log_g        = -0.5 * (V**2).sum(1) - log_denom
+    w_terms      = np.array([np.log(weights[k] + 1e-300) - (U[k] * (U[k] + V)).sum(1)
+                              for k in range(K)])
+    return np.logaddexp.reduce(w_terms, axis=0) + log_g
+
+
+def smglrt(test_data: np.ndarray, train_data: np.ndarray,
+           s: np.ndarray, K: int = 3,
+           n_segments: int = None) -> np.ndarray:
+    """
+    Segmented-Mixing GLRT (Ma et al., IEEE JSTARS 2025).
+    Requires K ≥ 3.
+    """
+    d = test_data.shape[1]
+    if n_segments is None:
+        n_segments = max(1, d // 2)
+    n_segments = min(n_segments, d)
+    base, extra = d // n_segments, d % n_segments
+    segs, start = [], 0
+    for j in range(n_segments):
+        end = start + base + (1 if j < extra else 0)
+        segs.append(slice(start, end)); start = end
+
+    means, Sigma, weights = _fit_gmm_shared_cov(train_data, K)
+    Sigma  = (Sigma + Sigma.T) / 2
+    eigv, eigvec = np.linalg.eigh(Sigma)
+    eigv   = np.clip(eigv, 1e-12, None)
+    Si     = eigvec @ np.diag(1.0 / eigv) @ eigvec.T
+    log_det = np.sum(np.log(eigv))
+
+    n_test = len(test_data)
+    lH0    = np.zeros((n_test, K))
+    lH1    = np.zeros((n_test, K))
+    for k in range(K):
+        diff0     = test_data - means[k]
+        lH0[:, k] = (np.log(weights[k] + 1e-300)
+                     - 0.5 * (d * np.log(2 * np.pi) + log_det
+                               + (diff0 @ Si * diff0).sum(1)))
+        alpha_k = np.zeros((n_test, n_segments))
+        for j, seg in enumerate(segs):
+            dt    = s[seg] - means[k][seg]
+            Sdt   = Si[seg, :][:, seg] @ dt
+            num_j = (test_data[:, seg] - means[k][seg]) @ Sdt
+            alpha_k[:, j] = np.clip(num_j / (float(dt @ Sdt) + 1e-12), 0.0, 1.0)
+        mu1 = np.zeros_like(test_data)
+        for j, seg in enumerate(segs):
+            aj = alpha_k[:, j:j+1]
+            mu1[:, seg] = aj * s[seg] + (1 - aj) * means[k][seg]
+        diff1     = test_data - mu1
+        lH1[:, k] = (np.log(weights[k] + 1e-300)
+                     - 0.5 * (d * np.log(2 * np.pi) + log_det
+                               + (diff1 @ Si * diff1).sum(1)))
+    return (np.logaddexp.reduce(lH1.T, axis=0)
+            - np.logaddexp.reduce(lH0.T, axis=0))
